@@ -6,31 +6,46 @@ from datetime import datetime, timezone
 import hashlib
 from email.mime.text import MIMEText
 from email.mime.multipart import MIMEMultipart
+from urllib.parse import urljoin
 import feedparser
 import requests
 from bs4 import BeautifulSoup
-import google.generativeai as genai
+from google import genai
+from google.genai import errors as genai_errors
 
 HISTORICO_ARQUIVO = "historico.json"
 
-# 1. Feeds RSS de Notícias (Folha Dirigida prioritária)
+# Modelos de TEXTO, em ordem de preferência. Se um falhar (fora do ar, cota, desativado),
+# o script tenta o próximo. NÃO escolher modelo automaticamente pela lista do Google:
+# foi isso que quebrou em 02/12/2026 (pegou um modelo que só gera áudio).
+# Para trocar sem mexer no código, crie o secret GEMINI_MODEL no GitHub.
+MODELOS_GEMINI = [
+    "gemini-3.8-flash",
+    "gemini-3.6-flash",
+    "gemini-flash-latest",
+    "gemini-3.5-flash-lite",
+]
+
+# 1. Feeds RSS de Notícias
+# (Folha Dirigida não tem mais RSS: é lida direto da página inicial, ver coletar_folha_dirigida)
 FEEDS_NOTICIAS = [
-    {"nome": "Folha Dirigida / Qconcursos", "url": "https://folha.qconcursos.com/feed/", "prioridade": True},
-    {"nome": "Folha Dirigida (Blog)", "url": "https://folhadirigida.com.br/feed/", "prioridade": True},
     {"nome": "Gran Cursos Online", "url": "https://blog.grancursosonline.com.br/feed/", "prioridade": False},
     {"nome": "Estratégia Concursos", "url": "https://www.estrategiaconcursos.com.br/blog/feed/", "prioridade": False},
-    {"nome": "Próximos Concursos", "url": "https://proximosconcursos.com/feed/", "prioridade": False}
 ]
 
-# 2. Feeds RSS do YouTube
+# Página inicial da Folha Dirigida (fonte prioritária)
+FOLHA_DIRIGIDA_URL = "https://folha.qconcursos.com/"
+FOLHA_DIRIGIDA_MAX_LINKS = 40
+
+# 2. Feeds RSS do YouTube (IDs conferidos em 03/12/2026)
 FEEDS_YOUTUBE = [
-    {"nome": "Folha Dirigida por Qconcursos", "url": "https://www.youtube.com/feeds/videos.xml?channel_id=UC7m-d1i6F_tH_w0Y0P3y0Xw", "prioridade": True},
-    {"nome": "Gran Concursos", "url": "https://www.youtube.com/feeds/videos.xml?channel_id=UC6PjQvC_3_qN-Uj9h1m0g6w", "prioridade": False},
-    {"nome": "Estratégia Concursos", "url": "https://www.youtube.com/feeds/videos.xml?channel_id=UCs7z5QJbF7rYmO2m2y5s2gA", "prioridade": False},
-    {"nome": "Direção Concursos", "url": "https://www.youtube.com/feeds/videos.xml?channel_id=UCO6p2bA_uB9Q9t1y1e9z9qg", "prioridade": False}
+    {"nome": "Qconcursos", "url": "https://www.youtube.com/feeds/videos.xml?channel_id=UCgaX4BKBIfLtPiHallJNdwQ", "prioridade": False},
+    {"nome": "Gran Cursos Online", "url": "https://www.youtube.com/feeds/videos.xml?channel_id=UC74icFVsxTFr2BW3Vm8n_iw", "prioridade": False},
+    {"nome": "Estratégia Concursos", "url": "https://www.youtube.com/feeds/videos.xml?channel_id=UChvwkhC3eHxJsVxW_ItDjdA", "prioridade": False},
+    {"nome": "Direção Concursos", "url": "https://www.youtube.com/feeds/videos.xml?channel_id=UCaKcls8S67BP8E-XKBSKZQg", "prioridade": False}
 ]
 
-# 3. Canais do Telegram
+# 3. Canais do Telegram (só entram mensagens das últimas 48h)
 CANAIS_TELEGRAM = [
     {"nome": "folhadirigidanoticias", "prioridade": True},
     {"nome": "GranCursosNoticias", "prioridade": False},
@@ -42,16 +57,8 @@ CANAIS_TELEGRAM = [
     {"nome": "bancodobrasilec", "prioridade": False}
 ]
 
-# 4. Páginas Oficiais de Vendas, Banners de Topo e Agregadores de Cupons
-URLS_CUPONS = [
-    {"nome": "Estratégia Concursos (Página Principal / Loja)", "url": "https://www.estrategiaconcursos.com.br/"},
-    {"nome": "Gran Cursos Online (Página Principal / Loja)", "url": "https://www.grancursosonline.com.br/"},
-    {"nome": "Direção Concursos (Página Principal / Loja)", "url": "https://www.direcaoconcursos.com.br/"},
-    {"nome": "Cuponomia - Estratégia Concursos", "url": "https://www.cuponomia.com.br/desconto/estrategia-concursos"},
-    {"nome": "Cuponomia - Gran Cursos", "url": "https://www.cuponomia.com.br/desconto/gran-cursos"},
-    {"nome": "Cuponomia - Direção Concursos", "url": "https://www.cuponomia.com.br/desconto/direcao-concursos"},
-    {"nome": "Gran Cursos Descontos", "url": "https://blog.grancursosonline.com.br/tag/desconto/feed/"}
-]
+HEADERS = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
+
 
 def carregar_historico():
     if os.path.exists(HISTORICO_ARQUIVO):
@@ -83,11 +90,57 @@ def formatar_data(entry):
         return time.strftime("%d/%m/%Y %H:%M", parsed_time)
     return "Recente"
 
+def coletar_folha_dirigida(historico, novos_hashes, agora):
+    """A Folha Dirigida tirou o RSS. Lê as manchetes (links /n/...) da página inicial.
+    Links que continuam na capa têm a data no histórico renovada, para não voltarem como novos."""
+    itens = []
+    resp = requests.get(FOLHA_DIRIGIDA_URL, headers=HEADERS, timeout=15)
+    if resp.status_code != 200:
+        print(f"Folha Dirigida: HTTP {resp.status_code}")
+        return itens
+    soup = BeautifulSoup(resp.text, "html.parser")
+    vistos = set()
+    for a in soup.select('a[href*="/n/"]'):
+        link = urljoin(FOLHA_DIRIGIDA_URL, a.get("href", "")).split("?")[0]
+        titulo = (a.get("title") or a.get_text(separator=" ", strip=True)).strip()
+        # Links de menu/categoria ("Fiscais", "Concursos Federais"...) têm título curto; manchete não.
+        if link in vistos or len(titulo) < 30:
+            continue
+        vistos.add(link)
+        if link not in historico:
+            itens.append(
+                "⭐ [FONTE PRIORITÁRIA - FOLHA DIRIGIDA / QCONCURSOS]\n"
+                f"Título: {titulo[:200]}\n"
+                f"Link: {link}"
+            )
+        novos_hashes[link] = agora
+        if len(vistos) >= FOLHA_DIRIGIDA_MAX_LINKS:
+            break
+    print(f"Folha Dirigida: {len(vistos)} manchetes na capa, {len(itens)} novas")
+    return itens
+
+def mensagem_telegram_recente(msg, max_horas=48):
+    bloco = msg.find_parent("div", class_="tgme_widget_message")
+    tempo = bloco.find("time") if bloco else None
+    if not tempo or not tempo.get("datetime"):
+        return False
+    try:
+        pub_dt = datetime.fromisoformat(tempo["datetime"])
+    except ValueError:
+        return False
+    return (datetime.now(timezone.utc) - pub_dt).total_seconds() <= max_horas * 3600
+
 def coletar_tudo(historico):
     itens_prioritarios = []
     itens_complementares = []
     novos_hashes = {}
     agora = time.time()
+
+    # 0. Folha Dirigida (página inicial)
+    try:
+        itens_prioritarios.extend(coletar_folha_dirigida(historico, novos_hashes, agora))
+    except Exception as e:
+        print(f"Erro Folha Dirigida: {e}")
 
     # 1. RSS
     for feed_info in FEEDS_NOTICIAS:
@@ -141,17 +194,18 @@ def coletar_tudo(historico):
             print(f"Erro YouTube {nome}: {e}")
 
     # 3. Telegram
-    headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
     for tg_info in CANAIS_TELEGRAM:
         canal = tg_info["nome"]
         eh_prioridade = tg_info["prioridade"]
         try:
             url = f"https://t.me/s/{canal}"
-            resp = requests.get(url, headers=headers, timeout=12)
+            resp = requests.get(url, headers=HEADERS, timeout=12)
             if resp.status_code == 200:
                 soup = BeautifulSoup(resp.text, "html.parser")
                 mensagens = soup.find_all("div", class_="tgme_widget_message_text")
                 for msg in mensagens[-6:]:
+                    if not mensagem_telegram_recente(msg, 48):
+                        continue
                     texto = msg.get_text(separator=" ", strip=True)
                     if texto and len(texto) > 20:
                         msg_hash = hashlib.md5(texto.encode("utf-8")).hexdigest()
@@ -166,107 +220,85 @@ def coletar_tudo(historico):
         except Exception as e:
             print(f"Erro Telegram @{canal}: {e}")
 
-    # 4. Raspagem de Cupons e Banners de Topo
-    itens_cupons = []
-    palavras_cupom = ["cupom", "% off", "off", "desconto", "código", "assinatura", "promoção", "oferta", "lote"]
-
-    for item in URLS_CUPONS:
-        url = item["url"]
-        nome = item["nome"]
-        try:
-            if "feed" in url:
-                feed = feedparser.parse(url)
-                for entry in feed.entries[:4]:
-                    link = entry.get("link", "")
-                    if link and link not in historico and eh_recente(entry, 48):
-                        itens_cupons.append(f"[Cupom - {nome}]: {entry.title}\nLink: {link}")
-                        novos_hashes[link] = agora
-            else:
-                resp = requests.get(url, headers=headers, timeout=12)
-                if resp.status_code == 200:
-                    soup = BeautifulSoup(resp.text, "html.parser")
-                    
-                    # 1. Procura em cabeçalhos, banners e faixas de aviso
-                    banners = soup.find_all(["header", "nav", "div", "span", "p", "a", "h2", "h3"], limit=150)
-                    textos_capturados = []
-                    
-                    for el in banners:
-                        txt = el.get_text(strip=True)
-                        if 10 < len(txt) < 180:
-                            txt_lower = txt.lower()
-                            if any(k in txt_lower for k in palavras_cupom):
-                                if txt not in textos_capturados:
-                                    textos_capturados.append(txt)
-
-                    if textos_capturados:
-                        resumo_banners = " | ".join(textos_capturados[:8])
-                        itens_cupons.append(f"🎟️ [FAIXA / BANNER OFICIAL - {nome}]: {resumo_banners}\nLink: {url}")
-        except Exception as e:
-            print(f"Erro Cupons {nome}: {e}")
-
-    todos_itens = itens_prioritarios + itens_complementares + itens_cupons
+    todos_itens = itens_prioritarios + itens_complementares
     return todos_itens, novos_hashes
 
-def obter_modelo():
-    try:
-        for m in genai.list_models():
-            if "flash" in m.name.lower() and "generateContent" in m.supported_generation_methods:
-                return m.name
-    except Exception:
-        pass
-    return "gemini-1.5-flash-latest"
-
-def analisar_unificado(conteudo):
-    api_key = os.environ.get("GEMINI_API_KEY", "").strip()
-    genai.configure(api_key=api_key)
-    model = genai.GenerativeModel(obter_modelo())
-
-    prompt = (
-        "Você é um jornalista analista sênior de concursos e especialista em encontrar códigos de cupons e descontos reais.\n"
-        "Analise o material coletado nas últimas horas e gere o boletim com as duas seções abaixo:\n\n"
-        "🎯 DIRETRIZES DE NOTÍCIAS:\n"
+def montar_prompt(conteudo):
+    return (
+        "Você é um jornalista analista sênior de concursos públicos.\n"
+        "Analise o material coletado nas últimas horas e gere o boletim de notícias.\n\n"
+        "🎯 DIRETRIZES:\n"
         "1. PRIORIDADE MÁXIMA PARA FOLHA DIRIGIDA / QCONCURSOS (itens com ⭐).\n"
         "2. COMPLEMENTE com os outros portais (Estratégia, Gran, Direção).\n"
-        "3. Priorize atos oficiais: editais publicados, bancas definidas, comissões, autorizações e concursos de alto interesse.\n\n"
-        "🎯 DIRETRIZES DE CUPONS E OFERTAS (MÁXIMA ATENÇÃO):\n"
-        "1. Procure nos textos marcados como [FAIXA / BANNER OFICIAL] e nas mensagens do Telegram os códigos de cupom de desconto (geralmente palavras em MAIÚSCULAS como 'TRANSPETRO20', 'RECOMECO', 'TURBO30', etc.), porcentagens de desconto e promoções de lote.\n"
-        "2. Se encontrar códigos de cupons, DESTAQUE O CÓDIGO EXATO, a porcentagem de desconto e a que cursos/instituição se aplica.\n"
-        "3. Se houver apenas promoções de assinatura sem código explícito, resuma a condição da oferta.\n\n"
+        "3. Priorize atos oficiais: editais publicados, bancas definidas, comissões, autorizações e concursos de alto interesse.\n"
+        "4. IGNORE cupons, descontos, promoções e anúncios de venda de cursos ou materiais: o boletim é só de notícias.\n\n"
         "ESTRUTURA DO E-MAIL:\n\n"
         "=========================================\n"
-        "🔥 SEÇÃO 1: NOTÍCIAS QUENTES E EDITAIS RECENTES\n"
+        "🔥 NOTÍCIAS QUENTES E EDITAIS RECENTES\n"
         "=========================================\n"
         "📌 **[Nome do Concurso] — [Status / Destaque]**\n"
         "- **Resumo:** Vagas, remuneração, cargos ou novidade oficial (2 a 3 linhas).\n"
         "- **Fonte / Link:** [Link original]\n\n"
-        "=========================================\n"
-        "🎟️ SEÇÃO 2: CUPONS E PROMOÇÕES ATIVAS\n"
-        "=========================================\n"
-        "Formato para cada cupom ou promoção encontrada:\n"
-        "🏷️ **[Instituição: Estratégia / Gran / Direção / Qconcursos]**\n"
-        "- **Código do Cupom:** [CÓDIGO ou 'Aplicado direto no site']\n"
-        "- **Desconto / Condição:** [Ex: 20% de desconto no Pacote Transpetro, Assinatura em lote promocional, etc.]\n"
-        "- **Link:** [URL da oferta]\n\n"
         f"DADOS COLETADOS:\n{conteudo}"
     )
 
-    try:
-        res = model.generate_content(prompt)
-        return res.text
-    except Exception as e:
-        return f"Erro na IA: {str(e)}"
+def lista_de_modelos():
+    preferido = os.environ.get("GEMINI_MODEL", "").strip()
+    modelos = [preferido] if preferido else []
+    return modelos + [m for m in MODELOS_GEMINI if m != preferido]
 
-def enviar_email(corpo):
+def analisar_unificado(conteudo, client=None, espera_retry=20):
+    """Devolve (texto, modelo_usado). Se nenhum modelo responder, levanta RuntimeError."""
+    if client is None:
+        api_key = os.environ.get("GEMINI_API_KEY", "").strip()
+        client = genai.Client(api_key=api_key)
+    prompt = montar_prompt(conteudo)
+    falhas = []
+
+    for modelo in lista_de_modelos():
+        for tentativa in (1, 2):
+            try:
+                res = client.models.generate_content(model=modelo, contents=prompt)
+                texto = (res.text or "").strip()
+                if not texto:
+                    raise ValueError("resposta vazia")
+                print(f"Boletim gerado com {modelo}")
+                return texto, modelo
+            except genai_errors.APIError as e:
+                falhas.append(f"{modelo}: {e.code} {str(e)[:200]}")
+                print(f"Falha no modelo {modelo} (tentativa {tentativa}): {e.code} {str(e)[:200]}")
+                # Cota estourada ou instabilidade do Google: espera e tenta o mesmo modelo de novo uma vez
+                if tentativa == 1 and e.code in (429, 500, 503, 504):
+                    time.sleep(espera_retry)
+                    continue
+                break
+            except Exception as e:
+                falhas.append(f"{modelo}: {str(e)[:200]}")
+                print(f"Falha no modelo {modelo}: {str(e)[:200]}")
+                break
+
+    raise RuntimeError("Nenhum modelo Gemini respondeu:\n" + "\n".join(falhas))
+
+def montar_email_emergencia(noticias, erro):
+    lista = "\n\n---\n\n".join(noticias) if noticias else "(Nenhuma notícia nova nesta rodada.)"
+    return (
+        "⚠️ A IA (Gemini) não conseguiu gerar o boletim desta rodada.\n"
+        "Abaixo estão as notícias coletadas, sem resumo.\n\n"
+        + lista
+        + f"\n\n—\nDetalhe técnico do erro:\n{erro}"
+    )
+
+def enviar_email(corpo, assunto="🔥 Radar Concursos: Notícias Quentes"):
     remetente = os.environ.get("EMAIL_ORIGEM", "").strip()
     senha = os.environ.get("EMAIL_SENHA", "").strip()
     destinatarios_brutos = os.environ.get("EMAIL_DESTINO", "").strip()
-    
+
     lista_destinatarios = [e.strip() for e in destinatarios_brutos.split(",") if e.strip()]
 
     msg = MIMEMultipart()
     msg["From"] = remetente
     msg["To"] = ", ".join(lista_destinatarios)
-    msg["Subject"] = "🔥 Radar Concursos: Notícias Quentes + Cupons em Destaque"
+    msg["Subject"] = assunto
     msg.attach(MIMEText(corpo, "plain", "utf-8"))
 
     with smtplib.SMTP_SSL("smtp.gmail.com", 465) as server:
@@ -274,17 +306,30 @@ def enviar_email(corpo):
         server.sendmail(remetente, lista_destinatarios, msg.as_string())
     print(f"E-mail enviado com sucesso para: {lista_destinatarios}")
 
-if __name__ == "__main__":
-    print("Iniciando varredura com captura de cupons de cabeçalho...")
+def main():
+    print("Iniciando varredura de notícias...")
     historico = carregar_historico()
     novidades, novos_hashes = coletar_tudo(historico)
 
-    if novidades:
-        print(f"Coletados {len(novidades)} itens. Processando na IA...")
-        relatorio = analisar_unificado("\n---\n".join(novidades))
-        enviar_email(relatorio)
-        
-        historico.update(novos_hashes)
-        salvar_historico(historico)
-    else:
+    if not novidades:
         print("Nenhuma novidade recente encontrada nesta rodada. E-mail poupado.")
+        return
+
+    print(f"Coletados {len(novidades)} itens. Processando na IA...")
+    try:
+        relatorio, modelo = analisar_unificado("\n---\n".join(novidades))
+        enviar_email(relatorio + f"\n\n—\nGerado com {modelo}")
+    except RuntimeError as e:
+        # A IA falhou em todos os modelos: em vez de mandar só a mensagem de erro (como antes),
+        # manda a lista crua de notícias, com aviso no assunto.
+        print(str(e))
+        enviar_email(
+            montar_email_emergencia(novidades, str(e)),
+            assunto="⚠️ Radar Concursos: notícias SEM resumo (a IA falhou)",
+        )
+
+    historico.update(novos_hashes)
+    salvar_historico(historico)
+
+if __name__ == "__main__":
+    main()
