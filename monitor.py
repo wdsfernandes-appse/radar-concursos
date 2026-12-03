@@ -22,7 +22,6 @@ HISTORICO_ARQUIVO = "historico.json"
 MODELOS_GEMINI = [
     "gemini-3.8-flash",
     "gemini-3.6-flash",
-    "gemini-flash-latest",
     "gemini-3.5-flash-lite",
 ]
 
@@ -36,6 +35,7 @@ FEEDS_NOTICIAS = [
 # Página inicial da Folha Dirigida (fonte prioritária)
 FOLHA_DIRIGIDA_URL = "https://folha.qconcursos.com/"
 FOLHA_DIRIGIDA_MAX_LINKS = 40
+FOLHA_DIRIGIDA_MAX_RESUMOS = 15  # quantas matérias novas abrir por rodada para pegar o resumo
 
 # 2. Feeds RSS do YouTube (IDs conferidos em 03/12/2026)
 FEEDS_YOUTUBE = [
@@ -108,16 +108,30 @@ def coletar_folha_dirigida(historico, novos_hashes, agora):
             continue
         vistos.add(link)
         if link not in historico:
+            resumo = resumo_folha(link) if len(itens) < FOLHA_DIRIGIDA_MAX_RESUMOS else ""
             itens.append(
                 "⭐ [FONTE PRIORITÁRIA - FOLHA DIRIGIDA / QCONCURSOS]\n"
                 f"Título: {titulo[:200]}\n"
                 f"Link: {link}"
+                + (f"\nResumo: {resumo[:300]}" if resumo else "")
             )
         novos_hashes[link] = agora
         if len(vistos) >= FOLHA_DIRIGIDA_MAX_LINKS:
             break
     print(f"Folha Dirigida: {len(vistos)} manchetes na capa, {len(itens)} novas")
     return itens
+
+def resumo_folha(link):
+    """Linha-fina da matéria (og:description), para a IA não ter só o título."""
+    try:
+        resp = requests.get(link, headers=HEADERS, timeout=10)
+        if resp.status_code != 200:
+            return ""
+        soup = BeautifulSoup(resp.text, "html.parser")
+        meta = soup.find("meta", attrs={"property": "og:description"}) or soup.find("meta", attrs={"name": "description"})
+        return (meta.get("content") or "").strip() if meta else ""
+    except Exception:
+        return ""
 
 def mensagem_telegram_recente(msg, max_horas=48):
     bloco = msg.find_parent("div", class_="tgme_widget_message")
@@ -231,7 +245,9 @@ def montar_prompt(conteudo):
         "1. PRIORIDADE MÁXIMA PARA FOLHA DIRIGIDA / QCONCURSOS (itens com ⭐).\n"
         "2. COMPLEMENTE com os outros portais (Estratégia, Gran, Direção).\n"
         "3. Priorize atos oficiais: editais publicados, bancas definidas, comissões, autorizações e concursos de alto interesse.\n"
-        "4. IGNORE cupons, descontos, promoções e anúncios de venda de cursos ou materiais: o boletim é só de notícias.\n\n"
+        "4. IGNORE cupons, descontos, promoções e anúncios de venda de cursos ou materiais: o boletim é só de notícias.\n"
+        "5. Use SOMENTE as informações dos DADOS COLETADOS. Não invente nem complete números, vagas, salários, bancas ou datas; "
+        "se o item só tiver título, resuma apenas o que o título diz.\n\n"
         "ESTRUTURA DO E-MAIL:\n\n"
         "=========================================\n"
         "🔥 NOTÍCIAS QUENTES E EDITAIS RECENTES\n"
